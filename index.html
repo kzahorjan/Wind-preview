@@ -1,544 +1,315 @@
 <!doctype html>
 <html lang="en">
-<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Wind Canvas</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drift</title>
 <style>
-  * { box-sizing:border-box; }
-  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#fff;
-    color:#000; font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,sans-serif; }
-  canvas { display:block; width:100vw; height:100vh; cursor:crosshair; }
-  #ui { position:fixed; top:22px; left:24px; z-index:3; font-size:11px; line-height:1.45;
-    letter-spacing:.01em; pointer-events:none;
-    background:rgba(255,255,255,.9); border:1px solid #000; padding:10px 14px; }
-  #title { font-size:14px; margin-bottom:7px; }
-  #data { opacity:.65; }
-  #location { margin-top:3px; opacity:.45; }
-  #controls { position:fixed; right:24px; top:22px; z-index:3; display:flex; gap:6px; }
-  button, input { border:1px solid #000; background:#fff; color:#000; padding:6px 9px;
-    font:11px inherit; cursor:pointer; }
-  button:hover { background:#000; color:#fff; }
-  #city-search { width:160px; }
-  #city-search:focus { outline:none; background:#f3f3f3; }
-  #hint { position:fixed; left:24px; bottom:20px; z-index:3; font-size:10px;
-    background:rgba(255,255,255,.9); border:1px solid #000; padding:6px 10px; }
-  #hint a { color:#000; text-decoration:underline; }
-  #hint a:hover { opacity:.55; }
+  body { margin: 0; background: white; }
+  canvas { border: 1px solid black; margin: 12px; touch-action: none; display: block; width: calc(100vw - 26px); height: calc(100dvh - 54px); }
+  footer { margin: -6px 12px 0; display:flex; align-items:center; gap:12px; font:12px system-ui; color:#444 }
+  button, a { color:inherit; font:inherit }
+  button { background:none; border:none; padding:5px 0; cursor:pointer }
+  button:hover { text-decoration:underline }
+  a { margin-left:auto }
+  @media(max-width:420px) { footer { font-size:11px; gap:6px } }
+  #place { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  #place span { display:block; overflow:hidden; text-overflow:ellipsis }
+  footer button, footer a { flex-shrink:0 }
+  @media(min-width:600px) { #place span { display:inline; margin-right:12px } }
 </style>
-</head>
-<body>
-<canvas id="canvas"></canvas>
-
-<div id="ui">
-  <div id="title">Wind Canvas</div>
-  <div id="data">Connecting to Open-Meteo…</div>
-  <div id="location">Using browser location · fallback: Bratislava</div>
-</div>
-
-<div id="controls">
-  <input type="text" id="city-search" list="city-results" placeholder="search city…" autocomplete="off">
-  <datalist id="city-results"></datalist>
-  <button id="reset">reset</button>
-</div>
-
-<div id="hint">source: <a href="https://open-meteo.com" target="_blank" rel="noopener">open-meteo.com</a></div>
-
+<canvas aria-label="Move the pointer or drag to guide a growing thread. Press and hold to lengthen it. Press R to reset."></canvas>
+<footer>
+  <span id="place" hidden aria-live="polite"></span>
+  <button id="weather" aria-live="polite" title="Share approximate coordinates with Open-Meteo and BigDataCloud">Use local wind</button>
+  <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a>
+</footer>
 <script>
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-const dataEl = document.getElementById("data");
-const locationEl = document.getElementById("location");
-
-let W, H, dpr;
-let arrows = [];
-let running = true;
-let lastT = null;
-
-// Values actually used for drawing — these ease toward the *target values
-// whenever fresh API data arrives, instead of snapping instantly.
-let windSpeed = 4, windDir = 270, gust = 5;
-let targetWindSpeed = 4, targetWindDir = 270, targetGust = 5;
-let cloudCover = 50, targetCloudCover = 50;
-let targetTemp = 15;
-
-// Cursor disturbs nearby marks — reads the crosshair as a little probe.
-let mouseX = -9999, mouseY = -9999, mouseActive = false;
-
-let clouds = [];
-let elapsed = 0;
-
-const COUNT = 800;
-const WORLD_SCALE = 1.35;
-const EASE_TAU = 6; // seconds — how gently the field eases toward new readings
-const WORD = "wind";
-
-function fontSizeFor(size) {
-  return (9 + size*7) * 2/3;
+const place = document.querySelector('#place');
+const weather = document.querySelector('#weather');
+let waveTime=0, gustBoost=0;
+let windX=0, windY=0, active=false, session=0, refresh;
+function stopWeather(message) {
+  session++;
+  clearTimeout(refresh);
+  active=false;
+  windX=windY=gustBoost=0;
+  place.hidden=true;
+  place.textContent='';
+  weather.textContent=message;
+  weather.title='Share approximate coordinates with Open-Meteo and BigDataCloud';
 }
-function speedLabel() {
-  return windSpeed.toFixed(1) + " m/s";
-}
-function computeCharOffsets(word, fontSize) {
-  ctx.font = "400 " + fontSize.toFixed(1) + "px Inter, sans-serif";
-  const offsets = [];
-  let x = 0;
-  for (let i=0; i<word.length; i++) {
-    offsets.push(x);
-    x += ctx.measureText(word[i]).width;
+async function loadWind(id, url) {
+  try {
+    const response=await fetch(url,{signal:AbortSignal.timeout(10000)});
+    if (!response.ok) throw Error();
+    const {wind_speed_10m:speed,wind_direction_10m:degrees,wind_gusts_10m:gust}=(await response.json()).current;
+    if (id!==session) return;
+    if (!Number.isFinite(speed)||!Number.isFinite(degrees)||speed<0) throw Error();
+    // Meteorological bearings point upwind. Canvas y increases southward.
+    const angle=degrees*Math.PI/180;
+    const strength=Math.min(speed,60)/60;
+    gustBoost=Number.isFinite(gust) ? Math.min(1.5,Math.max(0,gust-speed)/Math.max(speed,10)) : strength;
+    windX=-Math.sin(angle)*strength;
+    windY=Math.cos(angle)*strength;
+    const from=['N','NE','E','SE','S','SW','W','NW'][Math.round(degrees/45)%8];
+    weather.textContent=from+' '+Math.round(speed)+' km/h ×';
+    refresh=setTimeout(()=>loadWind(id,url),900000);
+  } catch {
+    if (id===session) stopWeather('Wind unavailable · Retry');
   }
-  return offsets;
+}
+async function showCity(id, lat, lon) {
+  try {
+    const url = new URL('https://api.bigdatacloud.net/data/reverse-geocode-client');
+    url.search = new URLSearchParams({latitude:lat, longitude:lon, localityLanguage:'en'});
+    const response = await fetch(url, {signal:AbortSignal.timeout(8000)});
+    if (!response.ok || id !== session) return;
+    const {city, locality} = await response.json();
+    if (id !== session || !(city || locality)) return;
+    const name = document.createElement('span');
+    name.textContent = city || locality;
+    name.title = name.textContent;
+    place.prepend(name);
+  } catch {
+    // Coordinates and wind remain available without a city lookup.
+  }
 }
 
-/* ---------------- checkered grayscale background (2px cells) ---------------- */
-let bgPattern = null;
-function buildBackground() {
-  const cellDev = Math.max(1, Math.round(2 * dpr)); // one 2px CSS cell in device pixels
-  const size = cellDev * 2;
-  const tile = document.createElement("canvas");
-  tile.width = tile.height = size;
-  const t = tile.getContext("2d");
-  t.fillStyle = "#ffffff";
-  t.fillRect(0, 0, size, size);
-  t.fillStyle = "#e8e8e8";
-  t.fillRect(0, 0, cellDev, cellDev);
-  t.fillRect(cellDev, cellDev, cellDev, cellDev);
-  bgPattern = ctx.createPattern(tile, "repeat");
-  // keep the tile exactly 4 CSS px wide regardless of the context's dpr scaling
-  if (bgPattern && bgPattern.setTransform) bgPattern.setTransform(new DOMMatrix().scale(4 / size));
-}
-function paintBackground() {
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = bgPattern || "#fff";
-  ctx.fillRect(0, 0, W, H);
-}
+weather.onclick=()=>{
+  if (active) return stopWeather('Use local wind');
+  active=true;
+  const id=++session;
+  weather.textContent='Locating… ×';
+  weather.title='Turn off local wind';
+  const unavailable=()=>{if(id===session) stopWeather('Location blocked · Retry')};
+  if (!navigator.geolocation) return unavailable();
+  navigator.geolocation.getCurrentPosition(({coords})=>{
+    if (id!==session) return;
+    weather.textContent='Loading wind… ×';
+    const lat=coords.latitude.toFixed(2), lon=coords.longitude.toFixed(2);
+    place.textContent=Math.abs(lat).toFixed(2)+'°'+(lat<0?'S':'N')+' '+
+                      Math.abs(lon).toFixed(2)+'°'+(lon<0?'W':'E');
+    place.hidden=false;
+    showCity(id, lat, lon);
+    loadWind(id,'https://api.open-meteo.com/v1/forecast?latitude='+lat+'&longitude='+lon+'&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m');
+  },unavailable,{timeout:12000,maximumAge:600000});
+};
+
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d');
+let count = 0, held = null, width, height;
+const dt = 1/60;
+let phase = Math.random()*Math.PI*2;
+let points = [], anchor, lengthPerLink;
 
 function resize() {
-  dpr = Math.min(devicePixelRatio || 1, 2);
-  W = innerWidth; H = innerHeight;
-  canvas.width = W*dpr;
-  canvas.height = H*dpr;
-  canvas.style.width = W+"px";
-  canvas.style.height = H+"px";
-  ctx.setTransform(dpr,0,0,dpr,0,0);
-  buildBackground();
-  regenerate();
-}
-
-function regenerate() {
-  arrows = [];
-  for (let i=0; i<COUNT; i++) arrows.push(makeArrow());
-  if (clouds.length === 0) initClouds();
-  running = true;
-  lastT = null;
-  paintBackground();
-}
-
-function makeArrow() {
-  const maxLife = 3 + Math.random()*5; // seconds this mark stays visible before it vanishes
-  const size = .55 + Math.random()*.9;
-  const fontSize = fontSizeFor(size);
-  const showsSpeed = Math.random() < 0.5;
-  const word = showsSpeed ? speedLabel() : WORD;
-  return {
-    x: Math.random()*W,
-    y: Math.random()*H,
-    size: size,
-    fontSize: fontSize,
-    showsSpeed: showsSpeed,
-    word: word,
-    charOffsets: computeCharOffsets(word, fontSize),
-    // Fixed personal bias plus a slow independent wobble — turbulence, not noise.
-    baseDeviation: (Math.random()-.5) * 0.22,
-    turbAmount: 0.04 + Math.random()*0.16,
-    turbFreq: 0.15 + Math.random()*0.4,
-    phase: Math.random()*Math.PI*2,
-    t: Math.random()*1000,
-    maxLife: maxLife,
-    life: Math.random()*maxLife, // staggered so marks don't all vanish in sync
-    dist: Math.random()*80, // staggered starting point in the flowing word
-    mouseDev: 0
-  };
-}
-
-function respawn(a) {
-  a.x = Math.random()*W;
-  a.y = Math.random()*H;
-  a.baseDeviation = (Math.random()-.5) * 0.22;
-  a.turbAmount = 0.04 + Math.random()*0.16;
-  a.turbFreq = 0.15 + Math.random()*0.4;
-  a.phase = Math.random()*Math.PI*2;
-  a.maxLife = 3 + Math.random()*5;
-  a.life = 0;
-  a.dist = Math.random()*80;
-  a.mouseDev = 0;
-  a.showsSpeed = Math.random() < 0.5;
-  a.word = a.showsSpeed ? speedLabel() : WORD;
-  a.charOffsets = computeCharOffsets(a.word, a.fontSize);
-}
-
-/* ---------------- clouds — abstract blob outlines, driven by cloud_cover ---------------- */
-function makeCloud() {
-  const baseR = 40 + (targetCloudCover/100)*95 + Math.random()*70;
-  const n = 7 + Math.floor(Math.random()*4);
-  const pts = [];
-  for (let i=0; i<n; i++) {
-    pts.push({
-      ang: (i/n) * Math.PI*2,
-      rBase: baseR * (0.7 + Math.random()*0.6),
-      wobFreq: 0.08 + Math.random()*0.2,
-      wobAmt: baseR*0.12,
-      phase: Math.random()*Math.PI*2,
-    });
-  }
-  return { cx: Math.random()*W, cy: Math.random()*H*0.8, pts, pvx: 0, pvy: 0, radius: baseR };
-}
-function cloudTargetCount() {
-  return Math.round((targetCloudCover/100) * 24); // 0 (clear) .. 24 (overcast)
-}
-function initClouds() {
-  clouds = [];
-  const n = cloudTargetCount();
-  for (let i=0; i<n; i++) clouds.push(makeCloud());
-}
-function syncCloudCount() {
-  const desired = cloudTargetCount();
-  while (clouds.length < desired) clouds.push(makeCloud());
-  while (clouds.length > desired) clouds.pop();
-}
-
-function stepClouds(dt) {
-  const baseRad = windDir * Math.PI/180;
-  const speed = 1 + windSpeed*0.5; // clouds drift slower than the ground-level field — a parallax layer
-  const windVX = Math.sin(baseRad) * speed;
-  const windVY = -Math.cos(baseRad) * speed;
-  const pushRadius = 260;
-  const pushStrength = 420; // px/s target velocity right at the cursor
-  const pushTau = 0.35;     // how quickly a cloud responds when pushed
-  const relaxTau = 1.4;     // how slowly it settles back once released
-  const bounce = 0.55;      // energy kept on bounce (0..1)
-
-  for (const c of clouds) {
-    let targetVX = 0, targetVY = 0;
-    if (mouseActive) {
-      const dx = c.cx - mouseX, dy = c.cy - mouseY;
-      const dist = Math.sqrt(dx*dx + dy*dy);
-      if (dist < pushRadius && dist > 0.001) {
-        const influence = Math.pow(1 - dist/pushRadius, 1.4);
-        targetVX = (dx/dist) * pushStrength * influence;
-        targetVY = (dy/dist) * pushStrength * influence;
-      }
-    }
-    const pushing = targetVX !== 0 || targetVY !== 0;
-    const k = 1 - Math.exp(-dt / (pushing ? pushTau : relaxTau));
-    c.pvx += (targetVX - c.pvx) * k;
-    c.pvy += (targetVY - c.pvy) * k;
-
-    c.cx += (windVX + c.pvx) * dt;
-    c.cy += (windVY + c.pvy) * dt;
-
-    // Bounce off the canvas edges instead of wrapping — reflect the total
-    // velocity (wind drift + push) so it visibly moves away from the wall.
-    if (c.cx < c.radius) {
-      c.cx = c.radius;
-      const totalVX = windVX + c.pvx;
-      if (totalVX < 0) c.pvx = -totalVX*bounce - windVX;
-    } else if (c.cx > W - c.radius) {
-      c.cx = W - c.radius;
-      const totalVX = windVX + c.pvx;
-      if (totalVX > 0) c.pvx = -totalVX*bounce - windVX;
-    }
-    if (c.cy < c.radius) {
-      c.cy = c.radius;
-      const totalVY = windVY + c.pvy;
-      if (totalVY < 0) c.pvy = -totalVY*bounce - windVY;
-    } else if (c.cy > H - c.radius) {
-      c.cy = H - c.radius;
-      const totalVY = windVY + c.pvy;
-      if (totalVY > 0) c.pvy = -totalVY*bounce - windVY;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = Math.round(w * devicePixelRatio);
+  canvas.height = Math.round(h * devicePixelRatio);
+  ctx.scale(canvas.width/w, canvas.height/h);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = 'black';
+  ctx.lineCap = ctx.lineJoin = 'round';
+  if (points.length) {
+    for (const p of [...points,anchor]) {
+      p.x *= w/width;
+      p.y *= h/height;
+      p.oldX=p.x;
+      p.oldY=p.y;
     }
   }
+  width=w;
+  height=h;
+  lengthPerLink = Math.sqrt(w*h/4800);
+  if (points.length) return;
+  anchor={x:w/2,y:h/2};
+  points=[{...anchor}];
 }
-
-function drawClouds() {
-  ctx.strokeStyle = "#000";
-  ctx.lineWidth = 2;
-  ctx.lineJoin = "round";
-  for (const c of clouds) {
-    const pts = c.pts.map(p => {
-      const r = p.rBase + Math.sin(elapsed*p.wobFreq + p.phase) * p.wobAmt;
-      return { x: c.cx + Math.cos(p.ang)*r, y: c.cy + Math.sin(p.ang)*r*0.6 };
-    });
-    const n = pts.length;
-    const mid0 = { x:(pts[n-1].x+pts[0].x)/2, y:(pts[n-1].y+pts[0].y)/2 };
-    ctx.beginPath();
-    ctx.moveTo(mid0.x, mid0.y);
-    for (let i=0; i<n; i++) {
-      const cur = pts[i], next = pts[(i+1)%n];
-      const midNext = { x:(cur.x+next.x)/2, y:(cur.y+next.y)/2 };
-      ctx.quadraticCurveTo(cur.x, cur.y, midNext.x, midNext.y);
-    }
-    ctx.closePath();
-    ctx.stroke();
-  }
+function confine(p) {
+  p.x = Math.max(1,Math.min(width-1,p.x));
+  p.y = Math.max(1,Math.min(height-1,p.y));
 }
-
-function tempObstacle() {
-  const fontSize = Math.min(W, H) * 0.64 / 1.5;
-  const marginRight = W * 0.08;
-  const anchorX = W - marginRight; // text is right-aligned to this point
-  const anchorY = H / 2;
-  const approxWidth = fontSize * 1.05; // rough width of a 2-3 char label at this size
-  return {
-    fontSize,
-    anchorX, anchorY,
-    x: anchorX - approxWidth * 0.5, // approximate visual center, used for the flow obstacle
-    y: anchorY,
-    radius: fontSize * 0.52,
-  };
+function follow(e) {
+  const box = canvas.getBoundingClientRect();
+  anchor.x = e.clientX - box.left - canvas.clientLeft;
+  anchor.y = e.clientY - box.top - canvas.clientTop;
+  confine(anchor);
 }
-
-function drawTemperature() {
-  const label = Math.round(targetTemp) + "°";
-  const o = tempObstacle();
-
-  ctx.save();
-  ctx.font = "400 " + o.fontSize.toFixed(0) + "px Inter, sans-serif";
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = "#000";
-  ctx.lineWidth = 2;
-  ctx.fillStyle = "transparent"; // no fill — outline only
-  if ("letterSpacing" in ctx) ctx.letterSpacing = (-o.fontSize * 0.045) + "px";
-  ctx.strokeText(label, o.anchorX, o.anchorY);
-  ctx.restore();
-}
-
-function shortestAngleDelta(a, b) {
-  return ((b - a + 540) % 360) - 180;
-}
-
-function stepField(dt) {
-  // Ease the drawn wind values toward whatever the API last reported.
-  const k = 1 - Math.exp(-dt / EASE_TAU);
-  windSpeed += (targetWindSpeed - windSpeed) * k;
-  gust      += (targetGust - gust) * k;
-  windDir   += shortestAngleDelta(windDir, targetWindDir) * k;
-  windDir   = (windDir + 360) % 360;
-  cloudCover += (targetCloudCover - cloudCover) * k;
-
-  const baseRad = windDir * Math.PI / 180;
-  const gustBoost = 1 + Math.max(0, gust - windSpeed) * 0.15;
-  const driftBase = 3 + windSpeed * 2.2;
-
-  for (const a of arrows) {
-    a.t += dt;
-    a.life += dt;
-    if (a.life >= a.maxLife) { respawn(a); continue; }
-
-    let dev = a.baseDeviation + Math.sin(a.t*a.turbFreq + a.phase) * a.turbAmount * gustBoost;
-
-    // Cursor disturbance: nearby marks swirl slightly around the probe point.
-    // Damped/eased rather than snapping instantly, so it feels smooth as the mouse moves.
-    {
-      const radius = 300; // enlarged scale
-      let target = 0;
-      if (mouseActive) {
-        const dx = a.x - mouseX, dy = a.y - mouseY;
-        const dist = Math.sqrt(dx*dx + dy*dy);
-        if (dist < radius) {
-          const influence = (1 - dist/radius);
-          const swirl = Math.atan2(dy, dx) + Math.PI/2;
-          target = Math.sin(swirl) * influence * 0.9;
-        }
-      }
-      const kMouse = 1 - Math.exp(-dt / 0.4);
-      a.mouseDev += (target - a.mouseDev) * kMouse;
-      dev += a.mouseDev;
-    }
-
-    a.radians = baseRad + dev;
-
-    const speedPx = driftBase * a.size;
-    a.x += Math.sin(a.radians) * speedPx * dt;
-    a.y -= Math.cos(a.radians) * speedPx * dt;
-    a.dist += speedPx * dt;
-
-    if (a.x < 0) a.x += W;
-    if (a.x > W) a.x -= W;
-    if (a.y < 0) a.y += H;
-    if (a.y > H) a.y -= H;
-  }
-}
-
-function draw() {
-  // Fully opaque clear — no accumulated history, no fading tail. Each mark is drawn
-  // at the same flat opacity for its whole life, then simply disappears (see respawn()).
-  paintBackground();
-
-  ctx.fillStyle = "#000";
-  ctx.globalAlpha = 1;
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "left";
-
-  for (const a of arrows) {
-    // Keep the word upright and readable no matter which way the wind points —
-    // without this, letters flip upside-down whenever the direction points "backward".
-    // (A pure rotation never reverses reading order, so the letter sequence stays as-is.)
-    let rot = a.radians - Math.PI/2;
-    rot = ((rot + Math.PI) % (2*Math.PI) + 2*Math.PI) % (2*Math.PI) - Math.PI;
-    if (rot > Math.PI/2 || rot < -Math.PI/2) {
-      rot += (rot > 0 ? -Math.PI : Math.PI);
-    }
-
-    ctx.font = "400 " + a.fontSize.toFixed(1) + "px Inter, sans-serif";
-    ctx.save();
-    ctx.translate(a.x, a.y);
-    ctx.rotate(rot);
-    for (let i=0; i<a.word.length; i++) {
-      ctx.fillText(a.word[i], a.charOffsets[i], 0);
-    }
-    ctx.restore();
-  }
-
-  drawClouds();
-  drawTemperature();
-}
-
-let lastSpeedLabel = null;
-function refreshSpeedLabels() {
-  const label = speedLabel();
-  if (label === lastSpeedLabel) return;
-  lastSpeedLabel = label;
-  for (const a of arrows) {
-    if (a.showsSpeed) {
-      a.word = label;
-      a.charOffsets = computeCharOffsets(label, a.fontSize);
-    }
-  }
-}
-
-function tick(t) {
-  if (!running) return;
-  if (lastT === null) lastT = t;
-  let dt = (t - lastT) / 1000;
-  dt = Math.min(dt, 0.05); // guard against big jumps (tab switches, etc.)
-  lastT = t;
-  elapsed += dt;
-
-  stepField(dt);
-  stepClouds(dt);
-  refreshSpeedLabels();
-  draw();
-  requestAnimationFrame(tick);
-}
-
-/* ---------------- location & wind data ---------------- */
-const GEO_LOCATION = { name: "My location", lat: null, lon: null };
-let currentLocation = GEO_LOCATION;
-
-async function fetchWindFor(lat, lon, place, forceCloudRefresh) {
-  const url =
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m,cloud_cover,temperature_2m` +
-    `&wind_speed_unit=ms`;
-  try {
-    const r = await fetch(url);
-    const d = await r.json();
-    targetWindSpeed = Number(d.current.wind_speed_10m ?? targetWindSpeed);
-    // API gives meteorological convention (direction the wind blows FROM).
-    // Our field moves marks TOWARD where the wind is going, so flip it 180°.
-    let metDir = null;
-    if (d.current.wind_direction_10m != null) {
-      metDir = Number(d.current.wind_direction_10m);
-      targetWindDir = (metDir + 180) % 360;
-    }
-    targetGust = Number(d.current.wind_gusts_10m ?? targetWindSpeed);
-    targetCloudCover = Number(d.current.cloud_cover ?? targetCloudCover);
-    targetTemp = Number(d.current.temperature_2m ?? targetTemp);
-    // On a deliberate location switch, redraw the whole sky so it's obviously different —
-    // a quiet background refresh just nudges the count so it doesn't visually jump.
-    if (forceCloudRefresh) initClouds(); else syncCloudCount();
-
-    dataEl.textContent =
-      `${targetWindSpeed.toFixed(1)} m/s  ·  ${Math.round(metDir ?? (targetWindDir+180)%360)}°  ·  gust ${targetGust.toFixed(1)} m/s  ·  clouds ${Math.round(targetCloudCover)}%`;
-    locationEl.textContent = place + " · updated " +
-      new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
-  } catch(e) {
-    dataEl.textContent = "Could not reach Open-Meteo";
-  }
-}
-
-async function refreshWind(forceCloudRefresh) {
-  const loc = currentLocation;
-  if (loc.lat === null) {
-    let lat = 48.1486, lon = 17.1077, place = "Bratislava";
-    try {
-      const pos = await new Promise((resolve,reject) =>
-        navigator.geolocation.getCurrentPosition(resolve,reject,{timeout:5000})
-      );
-      lat = pos.coords.latitude;
-      lon = pos.coords.longitude;
-      place = "your location";
-    } catch(e) {}
-    await fetchWindFor(lat, lon, place, forceCloudRefresh);
-  } else {
-    await fetchWindFor(loc.lat, loc.lon, loc.name, forceCloudRefresh);
-  }
-}
-
-/* ---------------- searchable city input (Open-Meteo geocoding) ---------------- */
-const citySearch = document.getElementById("city-search");
-const cityResults = document.getElementById("city-results");
-let searchResultsByLabel = {};
-let searchDebounce = null;
-
-async function searchCities(query) {
-  if (!query || query.length < 2) { cityResults.innerHTML = ""; return; }
-  try {
-    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=6&language=en`;
-    const r = await fetch(url);
-    const d = await r.json();
-    searchResultsByLabel = {};
-    cityResults.innerHTML = (d.results || []).map(c => {
-      const parts = [c.name, c.admin1, c.country].filter(Boolean);
-      const label = parts.join(", ");
-      searchResultsByLabel[label] = { name: c.name, lat: c.latitude, lon: c.longitude };
-      return `<option value="${label}"></option>`;
-    }).join("");
-  } catch(e) {}
-}
-
-citySearch.addEventListener("input", () => {
-  clearTimeout(searchDebounce);
-  const query = citySearch.value;
-  searchDebounce = setTimeout(() => searchCities(query), 300);
+canvas.addEventListener('pointermove', e => {
+  if (held === null || held === e.pointerId) follow(e);
 });
-
-citySearch.addEventListener("change", () => {
-  const match = searchResultsByLabel[citySearch.value];
-  if (!match) return;
-  currentLocation = match;
-  locationEl.textContent = "Loading " + match.name + "…";
-  refreshWind(true);
-  citySearch.value = "";
-  cityResults.innerHTML = "";
+canvas.addEventListener('pointerdown', e => {
+  if (held !== null || e.button !== 0) return;
+  held = e.pointerId;
+  canvas.setPointerCapture(held);
+  follow(e);
 });
-
-
-document.getElementById("reset").onclick = regenerate;
-
-canvas.addEventListener("mousemove", (e) => {
-  mouseX = e.clientX; mouseY = e.clientY; mouseActive = true;
-});
-canvas.addEventListener("mouseleave", () => { mouseActive = false; });
-
-addEventListener("resize", resize);
+for (const event of ['pointerup','pointercancel','lostpointercapture']) {
+  canvas.addEventListener(event, e => {
+    if (held === e.pointerId) held = null;
+  });
+}
+addEventListener('blur', () => { held = null; });
+addEventListener('resize', resize);
 resize();
-refreshWind();
-setInterval(refreshWind, 60000);
-requestAnimationFrame(tick);
+
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() !== 'r' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  held = null;
+  count = elapsed = 0;
+  grid.clear();
+  buckets.length = 0;
+  points = [{...anchor}];
+  phase = Math.random()*Math.PI*2;
+  ctx.clearRect(0,0,width,height);
+});
+
+function growThread() {
+  // Two links per physics step while pressed.
+  for (let n=0; n<2; n++) {
+    if (count === 0) {
+      const x=anchor.x+lengthPerLink*Math.cos(phase);
+      const y=anchor.y+lengthPerLink*Math.sin(phase);
+      points.push({x,y,oldX:x,oldY:y,fromX:anchor.x,fromY:anchor.y});
+      count=1;
+      continue;
+    }
+    const i=1+Math.floor(Math.random()*count);
+    const a=points[i-1], b=points[i], k=(Math.random()-0.5)*0.46;
+    const x=(a.x+b.x)/2+k*(a.y-b.y), y=(a.y+b.y)/2+k*(b.x-a.x);
+    points.splice(i,0,{x,y,oldX:x,oldY:y});
+    count++;
+  }
+}
+
+// Keep the spatial buckets across steps and reuse their storage.
+const grid = new Map();
+const buckets = [];
+function integrate() {
+  const root = points[0];
+  root.x = anchor.x;
+  root.y = anchor.y;
+  // Weather sets the envelope. Simulate gust timing and travelling ripples locally.
+  const strength = Math.hypot(windX,windY);
+  waveTime += dt * (5 + 9*strength);
+  const pulse = Math.max(0, Math.sin(waveTime*0.38 + 0.6*Math.sin(waveTime*0.21))) ** 4;
+  const force = lengthPerLink * 0.085 * (1 + gustBoost*pulse);
+  const flutter = 0.45 + 1.15*strength;
+  const gap=lengthPerLink*Math.min(7,Math.max(1.7,5800/count));
+  const cols=Math.ceil(width/gap)+3;
+  const gapSquared = gap*gap;
+  grid.clear();
+  for(let i=1;i<=count;i++) {
+    const p=points[i], {x,y}=p;
+    const a=points[i-1], b=points[i+1] || p;
+    p.x+=0.94*(x-p.oldX)+0.085*(a.x+b.x-2*x);
+    p.y+=0.94*(y-p.oldY)+0.085*(a.y+b.y-2*y);
+    if (strength) {
+      const wave = Math.sin(waveTime - i*0.18 + phase);
+      const ripple = Math.sin(2.3*waveTime - i*0.47);
+      const cross = flutter * (wave + 0.55*strength*ripple);
+      p.x += force * (windX - windY*cross);
+      p.y += force * (windY + windX*cross);
+    }
+    p.oldX=x;
+    p.oldY=y;
+    // Local repulsion keeps adjacent loops from bunching together.
+    const key=Math.floor(x/gap)+cols*Math.floor(y/gap);
+    for(let row=-1;row<=1;row++) for(let col=-1;col<=1;col++) {
+      const bucket=grid.get(key+row*cols+col);
+      if(!bucket) continue;
+      for(const j of bucket) {
+        if(i-j<3) continue;
+        const q=points[j], dx=p.x-q.x, dy=p.y-q.y;
+        const distanceSquared = dx*dx + dy*dy;
+        if (distanceSquared > gapSquared || !distanceSquared) continue;
+        const d = Math.sqrt(distanceSquared);
+        const f=0.024*(gap-d)/d;
+        p.x+=dx*f; p.y+=dy*f;
+        q.x-=dx*f; q.y-=dy*f;
+      }
+    }
+    let cell = grid.get(key);
+    if (!cell) {
+      cell = buckets[grid.size] ??= [];
+      cell.length = 0;
+      grid.set(key, cell);
+    }
+    cell.push(i);
+  }
+}
+
+function solveConstraints() {
+  // Share tension between neighbors while keeping the first point pinned.
+  for (let pass=0;pass<6;pass++) {
+    for (let i=1;i<=count;i++) {
+      const a=points[i-1], b=points[i];
+      const dx=b.x-a.x, dy=b.y-a.y;
+      const correction = (1-lengthPerLink/(Math.hypot(dx,dy)||1))*(i===1?1:0.5);
+      if (i>1) {
+        a.x += dx*correction;
+        a.y += dy*correction;
+      }
+      b.x -= dx*correction;
+      b.y -= dy*correction;
+      if (b.x<1 || b.x>width-1) b.oldX=Math.max(1,Math.min(width-1,b.x))+0.55*(b.x-b.oldX);
+      if (b.y<1 || b.y>height-1) b.oldY=Math.max(1,Math.min(height-1,b.y))+0.55*(b.y-b.oldY);
+      confine(b);
+      if (i>1) confine(a);
+    }
+  }
+}
+
+function simulate() {
+  if (held !== null) growThread();
+  if (!count) { Object.assign(points[0],anchor); return; }
+  integrate();
+  solveConstraints();
+}
+
+const playbackRate = 0.1;
+let previous=performance.now(), elapsed=0;
+function draw(now) {
+  elapsed += playbackRate * Math.min(0.05, (now-previous)/1000);
+  previous=now;
+  while (elapsed>=dt) {
+    for (const p of points) { p.fromX=p.x; p.fromY=p.y; }
+    simulate();
+    elapsed-=dt;
+  }
+  if (count) render(elapsed/dt);
+  requestAnimationFrame(draw);
+}
+
+function render(t) {
+  for (const p of points) {
+    p.drawX=p.x+((p.fromX ?? p.x)-p.x)*(1-t);
+    p.drawY=p.y+((p.fromY ?? p.y)-p.y)*(1-t);
+  }
+  ctx.clearRect(0,0,width,height);
+  ctx.beginPath();
+  // Smooth only the rendered positions, keeping both endpoints fixed.
+  points[0].drawX=anchor.x;
+  points[0].drawY=anchor.y;
+  for (let pass=0; pass<2; pass++) {
+    let x=anchor.x, y=anchor.y;
+    for (let i=1; i<count; i++) {
+      const p=points[i], next=points[i+1];
+      const px=p.drawX, py=p.drawY;
+      p.drawX=(x+2*px+next.drawX)/4;
+      p.drawY=(y+2*py+next.drawY)/4;
+      x=px;
+      y=py;
+    }
+  }
+  ctx.moveTo(anchor.x,anchor.y);
+  for (let i=1;i<count;i++) {
+    const a=points[i], b=points[i+1];
+    ctx.quadraticCurveTo(a.drawX,a.drawY,(a.drawX+b.drawX)/2,(a.drawY+b.drawY)/2);
+  }
+  ctx.lineTo(points[count].drawX,points[count].drawY);
+  ctx.stroke();
+}
+requestAnimationFrame(draw);
 </script>
-</body>
 </html>
